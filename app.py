@@ -4,6 +4,7 @@ import numpy as np
 
 from feature_builder import FeatureBuilder
 from ml_model import MLModel
+from optimizer import Optimizer
 
 from sklearn.metrics import (
     brier_score_loss,
