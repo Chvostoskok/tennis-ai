@@ -1,31 +1,40 @@
 import streamlit as st
 import pandas as pd
-import math
+import numpy as np
 
-from form_model import FormModel
+from feature_builder import FeatureBuilder
+from ml_model import MLModel
+
+from sklearn.metrics import (
+    brier_score_loss,
+    log_loss,
+    roc_auc_score
+)
 
 st.set_page_config(
-    page_title="Tennis AI Analyst 1.3",
+    page_title="Tennis AI Analyst 2.0",
     page_icon="🎾",
     layout="wide"
 )
 
-INITIAL_ELO = 1500
-K_FACTOR = 32
-SURFACE_WEIGHT = 0.4
-FORM_WEIGHTS = [0, 50, 100, 150, 200]
-
 
 @st.cache_data
 def load_data():
+
     frames = []
 
     for year in range(2019, 2026):
-        df = pd.read_csv(f"atp_matches_{year}.csv")
+
+        df = pd.read_csv(
+            f"atp_matches_{year}.csv"
+        )
+
         df["year"] = year
         frames.append(df)
 
-    data = pd.concat(frames, ignore_index=True)
+    data = pd.concat(
+        frames, ignore_index=True
+    )
 
     data["date"] = pd.to_datetime(
         data["tourney_date"].astype(str),
@@ -34,10 +43,15 @@ def load_data():
     )
 
     data = data.dropna(
-        subset=["date", "winner_name", "loser_name"]
+        subset=[
+            "date",
+            "winner_name",
+            "loser_name"
+        ]
     )
 
     if "score" in data.columns:
+
         data = data[
             ~data["score"].astype(str).str.contains(
                 r"W/O|WALKOVER",
@@ -46,268 +60,195 @@ def load_data():
             )
         ]
 
-    data["surface"] = data["surface"].fillna("Unknown")
+    data["surface"] = (
+        data["surface"].fillna("Unknown")
+    )
 
     data["available"] = (
         data["date"] + pd.Timedelta(days=21)
     )
 
-    return data.sort_values("date", kind="stable")
-
-
-def probability(a, b):
-    return 1 / (1 + 10 ** ((b - a) / 400))
-
-
-def correctness(p):
-    if p > 0.5:
-        return 1
-    if p < 0.5:
-        return 0
-    return 0.5
-
-
-def combined_rating(player, surface, overall, surfaces):
-    general = overall.get(player, INITIAL_ELO)
-
-    specific = surfaces.get(surface, {}).get(
-        player, INITIAL_ELO
+    return data.sort_values(
+        "date", kind="stable"
     )
-
-    return (
-        general * (1 - SURFACE_WEIGHT)
-        + specific * SURFACE_WEIGHT
-    )
-
-
-def update_pair(ratings, winner, loser):
-    a = ratings.get(winner, INITIAL_ELO)
-    b = ratings.get(loser, INITIAL_ELO)
-
-    p = probability(a, b)
-    change = K_FACTOR * (1 - p)
-
-    ratings[winner] = a + change
-    ratings[loser] = b - change
-
-
-def update(match, overall, surfaces, form):
-    winner = match["winner_name"]
-    loser = match["loser_name"]
-    surface = match["surface"]
-
-    form.update(
-        winner,
-        loser,
-        surface,
-        match["expected"],
-        match["date"]
-    )
-
-    update_pair(overall, winner, loser)
-
-    if surface not in surfaces:
-        surfaces[surface] = {}
-
-    update_pair(surfaces[surface], winner, loser)
 
 
 @st.cache_data
-def run_model(data):
-    overall = {}
-    surfaces = {}
-    form = FormModel()
+def build_features(data):
 
-    pending = []
-    results = []
+    builder = FeatureBuilder()
 
-    for date, matches in data.groupby("date", sort=True):
-
-        remaining = []
-
-        for match in pending:
-            if match["available"] < date:
-                update(match, overall, surfaces, form)
-            else:
-                remaining.append(match)
-
-        pending = remaining
-
-        for _, match in matches.iterrows():
-            winner = match["winner_name"]
-            loser = match["loser_name"]
-            surface = match["surface"]
-
-            a = combined_rating(
-                winner, surface, overall, surfaces
-            )
-
-            b = combined_rating(
-                loser, surface, overall, surfaces
-            )
-
-            base_probability = probability(a, b)
-
-            form_a = form.adjustment(
-                winner, surface, date
-            )
-
-            form_b = form.adjustment(
-                loser, surface, date
-            )
-
-            if match["year"] == 2025:
-
-                wr = pd.to_numeric(
-                    match.get("winner_rank"),
-                    errors="coerce"
-                )
-
-                lr = pd.to_numeric(
-                    match.get("loser_rank"),
-                    errors="coerce"
-                )
-
-                atp_correct = None
-
-                if pd.notna(wr) and pd.notna(lr):
-                    atp_correct = (
-                        1 if wr < lr
-                        else 0 if wr > lr
-                        else 0.5
-                    )
-
-                for weight in FORM_WEIGHTS:
-
-                    adjusted_a = a + form_a * weight
-                    adjusted_b = b + form_b * weight
-
-                    p = probability(
-                        adjusted_a, adjusted_b
-                    )
-
-                    results.append({
-                        "Datum turnaje": date,
-                        "Povrch": surface,
-                        "Vítěz": winner,
-                        "Poražený": loser,
-                        "Váha formy": weight,
-                        "Forma vítěze": form_a,
-                        "Forma poraženého": form_b,
-                        "Pravděpodobnost vítěze": p,
-                        "Správně": correctness(p),
-                        "ATP správně": atp_correct,
-                        "Brier": (1 - p) ** 2,
-                        "Log Loss": -math.log(
-                            max(p, 0.000001)
-                        )
-                    })
-
-            record = match.to_dict()
-            record["expected"] = base_probability
-            pending.append(record)
-
-    for match in pending:
-        update(match, overall, surfaces, form)
-
-    ranking = []
-
-    last_date = data["date"].max()
-
-    for player, rating in overall.items():
-        days = form.inactivity(player, last_date)
-
-        if days <= 365:
-            ranking.append({
-                "Hráč": player,
-                "Celkové Elo": round(rating),
-                "Antuka": round(
-                    surfaces.get("Clay", {}).get(
-                        player, INITIAL_ELO
-                    )
-                ),
-                "Tráva": round(
-                    surfaces.get("Grass", {}).get(
-                        player, INITIAL_ELO
-                    )
-                ),
-                "Tvrdý povrch": round(
-                    surfaces.get("Hard", {}).get(
-                        player, INITIAL_ELO
-                    )
-                ),
-                "Dní od posledního turnaje": days
-            })
-
-    return pd.DataFrame(results), pd.DataFrame(ranking)
+    return builder.build(data)
 
 
-st.title("🎾 Tennis AI Analyst 1.3")
+@st.cache_resource
+def train_models(train, features):
+
+    model = MLModel()
+
+    model.train(train, features)
+
+    return model
+
+
+def evaluate_predictions(name, y, p):
+
+    y = np.asarray(y)
+    p = np.asarray(p)
+
+    p = np.clip(
+        p, 0.000001, 0.999999
+    )
+
+    correct = np.where(
+        p == 0.5,
+        0.5,
+        ((p > 0.5).astype(int) == y)
+        .astype(float)
+    )
+
+    return {
+        "Model": name,
+        "Zapasy": len(y),
+        "Uspesnost (%)": correct.mean() * 100,
+        "Brier": brier_score_loss(y, p),
+        "Log Loss": log_loss(
+            y, p, labels=[0, 1]
+        ),
+        "ROC AUC": roc_auc_score(y, p)
+    }
+
+
+st.title("🎾 Tennis AI Analyst 2.0")
 
 st.caption(
-    "Elo + povrch + aktuální forma | Test 2025"
+    "Machine Learning | Trénink 2020–2024 "
+    "| Vývojový test 2025"
 )
 
 try:
-    data = load_data()
 
-    results, ranking = run_model(data)
+    with st.spinner(
+        "Načítám historická tenisová data..."
+    ):
 
-    st.success("Historický test byl dokončen.")
+        data = load_data()
+
+    with st.spinner(
+        "Vytvářím statistické profily hráčů..."
+    ):
+
+        dataset = build_features(data)
+
+    cutoff = pd.Timestamp("2025-01-01")
+
+    train = dataset[
+        (dataset["year"] < 2025)
+        & (
+            dataset["date"]
+            + pd.Timedelta(days=21)
+            < cutoff
+        )
+    ].copy()
+
+    test = dataset[
+        dataset["year"] == 2025
+    ].copy()
+
+    features = [
+        col for col in dataset.columns
+        if col.startswith("diff_")
+        or col.startswith("surface_")
+        or col in [
+            "best_of",
+            "elo_probability"
+        ]
+    ]
+
+    features = [
+        col for col in features
+        if train[col].notna().any()
+    ]
+
+    if train.empty or test.empty:
+        st.error("Chybí tréninková nebo testovací data.")
+        st.stop()
+
+    st.subheader("1. Připravená data")
 
     c1, c2, c3 = st.columns(3)
 
     c1.metric(
         "Tréninkové zápasy",
-        len(data[data["year"] < 2025])
+        len(train)
     )
 
     c2.metric(
         "Testovací zápasy",
-        len(data[data["year"] == 2025])
+        len(test)
     )
 
-    c3.metric("Testované modely", len(FORM_WEIGHTS))
-
-    st.subheader("1. Porovnání vlivu aktuální formy")
-
-    summary = results.groupby("Váha formy").agg(
-        Zapasy=("Správně", "size"),
-        Uspesnost=("Správně", "mean"),
-        Brier=("Brier", "mean"),
-        Log_Loss=("Log Loss", "mean")
-    ).reset_index()
-
-    summary["Úspěšnost (%)"] = (
-        summary["Uspesnost"] * 100
+    c3.metric(
+        "Analytické parametry",
+        len(features)
     )
 
-    summary = summary.drop(columns=["Uspesnost"])
-    summary = summary.sort_values("Brier")
+    with st.spinner(
+        "Trénuji tři modely strojového učení..."
+    ):
+
+        model = train_models(
+            train, features
+        )
+
+    st.success("Trénování bylo dokončeno.")
+
+    y = test["target"].astype(int)
+
+    predictions = model.predict(test)
+
+    predictions["Elo 1.2"] = (
+        test["elo_probability"].to_numpy()
+    )
+
+    rows = []
+
+    for name, probabilities in predictions.items():
+
+        rows.append(
+            evaluate_predictions(
+                name, y, probabilities
+            )
+        )
+
+    results = pd.DataFrame(rows)
+
+    results = results.sort_values("Brier")
+
+    st.subheader("2. Porovnání modelů")
 
     st.dataframe(
-        summary.round(4),
+        results.round(4),
         hide_index=True,
         use_container_width=True
     )
 
-    best = summary.iloc[0]
+    best = results.iloc[0]
 
-    baseline = summary[
-        summary["Váha formy"] == 0
+    baseline = results[
+        results["Model"] == "Elo 1.2"
     ].iloc[0]
 
     c1, c2, c3 = st.columns(3)
 
     c1.metric(
-        "Nejlepší váha formy",
-        int(best["Váha formy"])
+        "Nejlepší model",
+        best["Model"]
     )
 
     c2.metric(
-        "Úspěšnost modelu",
-        f"{best['Úspěšnost (%)']:.2f} %",
-        f"{best['Úspěšnost (%)'] - baseline['Úspěšnost (%)']:+.2f} p. b."
+        "Úspěšnost",
+        f"{best['Uspesnost (%)']:.2f} %"
     )
 
     c3.metric(
@@ -317,89 +258,181 @@ try:
         delta_color="inverse"
     )
 
-    st.subheader("2. Porovnání s žebříčkem ATP")
-
-    best_results = results[
-        results["Váha formy"] == best["Váha formy"]
-    ]
-
-    comparable = best_results.dropna(
-        subset=["ATP správně"]
+    st.bar_chart(
+        results.set_index("Model")[
+            "Uspesnost (%)"
+        ]
     )
 
-    if not comparable.empty:
+    best_probabilities = predictions[
+        best["Model"]
+    ]
 
-        elo_acc = comparable["Správně"].mean()
-        atp_acc = comparable["ATP správně"].mean()
+    st.subheader("3. Porovnání s žebříčkem ATP")
+
+    valid = test["diff_log_rank"].notna().to_numpy()
+
+    if valid.any():
+
+        rank_diff = test[
+            "diff_log_rank"
+        ].to_numpy()[valid]
+
+        actual = y.to_numpy()[valid]
+
+        rank_correct = np.where(
+            rank_diff == 0,
+            0.5,
+            (
+                (rank_diff < 0).astype(int)
+                == actual
+            ).astype(float)
+        )
+
+        p = best_probabilities[valid]
+
+        model_correct = np.where(
+            p == 0.5,
+            0.5,
+            (
+                (p > 0.5).astype(int)
+                == actual
+            ).astype(float)
+        )
+
+        atp_accuracy = rank_correct.mean() * 100
+
+        model_accuracy = model_correct.mean() * 100
 
         c1, c2, c3 = st.columns(3)
 
         c1.metric(
             "Náš model",
-            f"{elo_acc * 100:.2f} %"
+            f"{model_accuracy:.2f} %"
         )
 
         c2.metric(
             "Žebříček ATP",
-            f"{atp_acc * 100:.2f} %"
+            f"{atp_accuracy:.2f} %"
         )
 
         c3.metric(
             "Rozdíl proti ATP",
-            f"{(elo_acc-atp_acc)*100:+.2f} p. b."
+            f"{model_accuracy-atp_accuracy:+.2f} p. b."
         )
 
-    st.subheader("3. Úspěšnost podle povrchu")
+    st.subheader("4. Kalibrace pravděpodobností")
 
-    surface_summary = best_results.groupby(
-        "Povrch"
+    calibration = pd.DataFrame({
+        "Predikce": best_probabilities,
+        "Skutečnost": y.to_numpy()
+    })
+
+    calibration["Interval"] = pd.cut(
+        calibration["Predikce"],
+        bins=np.linspace(0, 1, 11),
+        include_lowest=True
+    )
+
+    calibration_summary = calibration.groupby(
+        "Interval", observed=True
     ).agg(
-        Zapasy=("Správně", "size"),
-        Uspesnost=("Správně", "mean"),
-        Brier=("Brier", "mean")
+        Zapasy=("Skutečnost", "size"),
+        Predikce=("Predikce", "mean"),
+        Skutecnost=("Skutečnost", "mean")
     ).reset_index()
 
-    surface_summary["Uspesnost"] *= 100
+    calibration_summary["Interval"] = (
+        calibration_summary["Interval"].astype(str)
+    )
+
+    calibration_summary["Predikce"] *= 100
+    calibration_summary["Skutecnost"] *= 100
 
     st.dataframe(
-        surface_summary.round(4),
+        calibration_summary.round(2),
         hide_index=True,
         use_container_width=True
     )
 
-    st.subheader("4. Žebříček nedávno aktivních hráčů")
+    st.line_chart(
+        calibration_summary.set_index(
+            "Predikce"
+        )["Skutecnost"]
+    )
 
-    if not ranking.empty:
-        ranking = ranking.sort_values(
-            "Celkové Elo", ascending=False
-        )
+    st.subheader("5. Kvalita vstupních dat")
 
-        st.dataframe(
-            ranking.head(50),
-            hide_index=True,
-            use_container_width=True
-        )
-
-    st.subheader("5. Detail predikcí")
+    quality = pd.DataFrame({
+        "Parametr": features,
+        "Dostupnost trénink (%)": [
+            train[col].notna().mean() * 100
+            for col in features
+        ],
+        "Dostupnost test (%)": [
+            test[col].notna().mean() * 100
+            for col in features
+        ]
+    })
 
     st.dataframe(
-        best_results,
+        quality.round(2),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.subheader("6. Detail predikcí")
+
+    detail = test[
+        [
+            "date",
+            "player_a",
+            "player_b",
+            "surface",
+            "target"
+        ]
+    ].copy()
+
+    detail["Skutecny vitez"] = np.where(
+        detail["target"] == 1,
+        detail["player_a"],
+        detail["player_b"]
+    )
+
+    for name, probabilities in predictions.items():
+
+        detail[name + " P(A) (%)"] = (
+            probabilities * 100
+        )
+
+    detail["P(A) (%)"] = (
+        best_probabilities * 100
+    )
+
+    detail["P(B) (%)"] = (
+        (1 - best_probabilities) * 100
+    )
+
+    st.dataframe(
+        detail.round(2),
         hide_index=True,
         use_container_width=True
     )
 
     st.download_button(
-        "Stáhnout výsledky všech modelů",
-        results.to_csv(index=False).encode("utf-8"),
-        "backtest_2025_v13.csv",
+        "Stáhnout predikce 2025",
+        detail.to_csv(index=False).encode("utf-8"),
+        "tennis_ai_predictions_2025.csv",
         "text/csv"
     )
 
     st.info(
-        "Rok 2025 slouží k ladění modelu. "
+        "Rok 2025 používáme k vývoji modelu. "
         "Nezávislé ověření provedeme na roce 2026. "
         "Ziskovost bez historických kurzů nehodnotíme."
     )
 
 except Exception as e:
+
     st.error(f"Chyba: {e}")
+    st.exception(e)
