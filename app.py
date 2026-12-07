@@ -443,7 +443,7 @@ try:
         "Nezávislé ověření provedeme na roce 2026. "
         "Ziskovost bez historických kurzů nehodnotíme."
     )
-st.divider()
+    st.divider()
 
     st.header("7. Automaticka optimalizace 2.1")
 
