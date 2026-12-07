@@ -91,7 +91,18 @@ def train_models(train, features):
 
     return model
 
+@st.cache_resource
+def optimize_models(dataset, train, features):
 
+    optimizer = Optimizer()
+
+    optimization_results = optimizer.optimize(
+        dataset, features
+    )
+
+    optimizer.refit(train)
+
+    return optimizer, optimization_results
 def evaluate_predictions(name, y, p):
 
     y = np.asarray(y)
@@ -432,7 +443,137 @@ try:
         "Nezávislé ověření provedeme na roce 2026. "
         "Ziskovost bez historických kurzů nehodnotíme."
     )
+st.divider()
 
+    st.header("7. Automaticka optimalizace 2.1")
+
+    with st.spinner(
+        "Testuji 35 variant modelu..."
+    ):
+
+        optimizer, optimization_results = (
+            optimize_models(
+                dataset, train, features
+            )
+        )
+
+    st.success("Optimalizace dokoncena.")
+
+    st.subheader("Vysledky optimalizace 2024")
+
+    st.dataframe(
+        optimization_results.round(4),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric(
+        "Nejlepsi kombinace",
+        optimization_results.iloc[0]["Kombinace"]
+    )
+
+    c2.metric(
+        "Optimalni C",
+        optimizer.best_c
+    )
+
+    c3.metric(
+        "Pocet parametru",
+        len(optimizer.best_features)
+    )
+
+    st.subheader("Vybrane parametry")
+
+    st.dataframe(
+        pd.DataFrame({
+            "Parametr": optimizer.best_features
+        }),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    optimized_p = optimizer.predict(test)
+
+    optimized_result = evaluate_predictions(
+        "Optimized Logistic 2.1",
+        y,
+        optimized_p
+    )
+
+    ensemble_p = np.mean(
+        [
+            predictions["Logistic Regression"],
+            predictions["Random Forest"],
+            predictions["Gradient Boosting"]
+        ],
+        axis=0
+    )
+
+    ensemble_result = evaluate_predictions(
+        "Ensemble 2.1",
+        y,
+        ensemble_p
+    )
+
+    final_results = pd.concat(
+        [
+            results,
+            pd.DataFrame([
+                optimized_result,
+                ensemble_result
+            ])
+        ],
+        ignore_index=True
+    ).sort_values("Brier")
+
+    st.subheader("8. Finalni porovnani modelu 2025")
+
+    st.dataframe(
+        final_results.round(4),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    final_best = final_results.iloc[0]
+
+    c1, c2, c3 = st.columns(3)
+
+    c1.metric(
+        "Nejlepsi model",
+        final_best["Model"]
+    )
+
+    c2.metric(
+        "Uspesnost",
+        f"{final_best['Uspesnost (%)']:.2f} %"
+    )
+
+    c3.metric(
+        "Brier Score",
+        f"{final_best['Brier']:.4f}",
+        f"{final_best['Brier'] - 0.2171:+.4f}",
+        delta_color="inverse"
+    )
+
+    st.bar_chart(
+        final_results.set_index("Model")[
+            "Uspesnost (%)"
+        ]
+    )
+
+    st.subheader("9. Prinos optimalizace")
+
+    st.metric(
+        "Zmena Brier Score proti verzi 2.0",
+        f"{optimized_result['Brier'] - 0.2171:+.4f}"
+    )
+
+    st.metric(
+        "Zmena uspesnosti v procentnich bodech",
+        f"{optimized_result['Uspesnost (%)'] - 64.4079:+.2f}"
+    )
 except Exception as e:
 
     st.error(f"Chyba: {e}")
